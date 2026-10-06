@@ -81,7 +81,7 @@ nixrescue can ever end up depending on *it* depending on *them*.
 
 ```nix
 {
-  inputs.nixtest.url = "github:corbet-nix/nixtest-corbet-ch";
+  inputs.nixtest.url = "git+https://git.corbet.ch/corbet-nix/nixtest-corbet-ch.git?allRefs=1";
 }
 ```
 
@@ -127,11 +127,21 @@ in
 }
 ```
 
+## Outputs
+
+| Output | Contents |
+|--------|----------|
+| `lib.mkEfiDisk` / `lib.mkBrokenDisk` / `lib.mkPurityChecks` | Plain-function fixtures (no `nixosModules` — see above) |
+| `checks` | `eval-tests` (eval-time), `purity-fixture-test` (eval-time), `esp-contents-test` (build-time, no VM), `fixtures-boot-vm-test` (OVMF VM) |
+| `formatter` | `nixfmt-rfc-style` |
+
 ## Testing this repo itself
 
-`nix flake check` runs three things: `checks/eval-tests.nix` (pure
+`nix flake check` runs four things: `checks/eval-tests.nix` (pure
 eval-time — every validation `throw` in both fixtures, forced without
-building anything), `checks/esp-contents-test.nix` (build-time, no VM —
+building anything), `checks/purity-fixture-test.nix` (the vendored purity
+harness's own self-test: compliant, violator, and vacuous tables, both
+directions), `checks/esp-contents-test.nix` (build-time, no VM —
 the actual bytes `mkEfiDisk` places, extracted back out with the same
 tools and compared byte-for-byte against what this check handed it), and
 `checks/fixtures-boot-vm-test.nix` (the one check that boots anything: a
@@ -141,6 +151,16 @@ squashed onto a single slot, and booted through real OVMF firmware; the
 same VM then formats and rediscovers a synthetic broken disk via
 `mkBrokenDisk`, once it's up). A fixture library nobody has exercised is a
 liability, not an asset.
+
+## Status
+
+Three fixtures ship as plain functions: `lib.mkEfiDisk` (UEFI disk assembly),
+`lib.mkBrokenDisk` (synthetic broken disk), and `lib.mkPurityChecks` (vendored
+purity harness, consumed by `nixiac` today). The remaining planned consumers
+(`nixboot`, `nixrescue`, `nixnas`, `nixstorage`, `nixvault`, `nixwatch`) are
+not wired up yet. `eval-tests` and `purity-fixture-test` assert at evaluation
+time; `esp-contents-test` executes at build time and `fixtures-boot-vm-test`
+boots a real OVMF VM — both prove only on Crow, so VM validation is pending.
 
 ## Licence
 

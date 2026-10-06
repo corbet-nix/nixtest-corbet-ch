@@ -26,10 +26,8 @@
       # ── Plain functions, not NixOS modules -- see the top-level README ──
       # for why this flake has no `nixosModules` at all. Each takes `pkgs`
       # (and, for the disk-assembly fixture, `lib`) directly from whatever
-      # evaluation calls it, exactly the `lib.mkMaintainer` convention
-      # nixrescue's own flake already uses for the same reason: a plain
-      # function needs no module system to merge its result into a
-      # caller's own config.
+      # evaluation calls it, as plain functions: a plain function needs no
+      # module system to merge its result into a caller's own config.
       lib = {
         mkEfiDisk = import ./lib/efi-disk.nix;
         mkBrokenDisk = import ./lib/broken-disk.nix;

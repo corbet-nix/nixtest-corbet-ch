@@ -20,22 +20,24 @@ let
 in
 {
   options.purityFixture.entries = mkOption {
-    type = types.attrsOf (types.submodule {
-      options = {
-        value = mkOption {
-          type = types.str;
-          description = "The fact this entry carries. A plain string, so it survives export.";
+    type = types.attrsOf (
+      types.submodule {
+        options = {
+          value = mkOption {
+            type = types.str;
+            description = "The fact this entry carries. A plain string, so it survives export.";
+          };
+          note = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = ''
+              Free text about THIS entry, in the operator's own words. Never branched on by this
+              module -- it is here because a comment cannot be exported and this can.
+            '';
+          };
         };
-        note = mkOption {
-          type = types.nullOr types.str;
-          default = null;
-          description = ''
-            Free text about THIS entry, in the operator's own words. Never branched on by this
-            module -- it is here because a comment cannot be exported and this can.
-          '';
-        };
-      };
-    });
+      }
+    );
     default = { };
     description = ''
       A synthetic fact table, for `lib/purity.nix`'s own self-test. Declaring an entry here does

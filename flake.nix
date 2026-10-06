@@ -14,7 +14,8 @@
     # directly), never against nixboot's or nixrescue's own modules.
   };
 
-  outputs = { self, nixpkgs }:
+  outputs =
+    { self, nixpkgs }:
     let
       lib = nixpkgs.lib;
       systems = [ "x86_64-linux" ];
@@ -35,15 +36,17 @@
         mkPurityChecks = import ./lib/purity.nix;
       };
 
-      checks = forAllSystems (system:
+      checks = forAllSystems (
+        system:
         import ./checks {
           pkgs = pkgsFor system;
           inherit lib nixpkgs system;
           mkEfiDisk = self.lib.mkEfiDisk;
           mkBrokenDisk = self.lib.mkBrokenDisk;
           mkPurityChecks = self.lib.mkPurityChecks;
-        });
+        }
+      );
 
-      formatter = forAllSystems (system: (pkgsFor system).nixpkgs-fmt);
+      formatter = forAllSystems (system: (pkgsFor system).nixfmt-rfc-style);
     };
 }

@@ -21,7 +21,12 @@
 # read the fact without building the world.
 #
 # NEVER exported by this flake, and never composed alongside a real module.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   inherit (lib) mkOption types mkIf;

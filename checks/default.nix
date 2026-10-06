@@ -21,18 +21,37 @@
 #                                   once it's up) `lib/broken-disk.nix`'s
 #                                   format-then-rediscover round trip.
 
-{ pkgs, lib, nixpkgs, mkEfiDisk, mkBrokenDisk, mkPurityChecks, system ? null }:
+{
+  pkgs,
+  lib,
+  nixpkgs,
+  mkEfiDisk,
+  mkBrokenDisk,
+  mkPurityChecks,
+  system ? null,
+}:
 
 {
   eval-tests = import ./eval-tests.nix {
-    inherit pkgs lib mkEfiDisk mkBrokenDisk;
+    inherit
+      pkgs
+      lib
+      mkEfiDisk
+      mkBrokenDisk
+      ;
   };
 
   # Kept OUT of eval-tests.nix on purpose: this one performs six full NixOS evaluations (three per
   # mkPurityChecks call, two calls), while eval-tests.nix is meant to stay instantaneous. Builds
   # nothing, boots nothing.
   purity-fixture-test = import ./purity-fixture-test.nix {
-    inherit pkgs lib nixpkgs mkPurityChecks system;
+    inherit
+      pkgs
+      lib
+      nixpkgs
+      mkPurityChecks
+      system
+      ;
   };
 
   esp-contents-test = import ./esp-contents-test.nix {
@@ -40,6 +59,12 @@
   };
 
   fixtures-boot-vm-test = import ./fixtures-boot-vm-test.nix {
-    inherit pkgs lib nixpkgs mkEfiDisk mkBrokenDisk;
+    inherit
+      pkgs
+      lib
+      nixpkgs
+      mkEfiDisk
+      mkBrokenDisk
+      ;
   };
 }

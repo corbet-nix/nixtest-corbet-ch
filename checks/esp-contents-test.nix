@@ -13,7 +13,11 @@
 # gets mounted from inside that VM at all, since real firmware reads it
 # directly).
 
-{ pkgs, lib, mkEfiDisk }:
+{
+  pkgs,
+  lib,
+  mkEfiDisk,
+}:
 
 let
   ukiContent = pkgs.writeText "esp-contents-test-uki" "stand-in UKI bytes -- this check never boots anything, only verifies placement";
@@ -23,17 +27,31 @@ let
   disk = mkEfiDisk {
     inherit pkgs lib;
     ukiFile = ukiContent;
-    extraEspFiles = { "EFI/nixtest/marker" = markerContent; };
+    extraEspFiles = {
+      "EFI/nixtest/marker" = markerContent;
+    };
     slots = [
-      { name = "slot-a"; content = slotAContent; }
-      { name = "slot-b"; sizeMiB = 2; } # no content: must come back all zero
+      {
+        name = "slot-a";
+        content = slotAContent;
+      }
+      {
+        name = "slot-b";
+        sizeMiB = 2;
+      } # no content: must come back all zero
     ];
   };
 in
 pkgs.runCommand "nixtest-efi-disk-contents-test"
-{
-  nativeBuildInputs = [ pkgs.gptfdisk pkgs.mtools pkgs.gawk pkgs.coreutils pkgs.diffutils ];
-}
+  {
+    nativeBuildInputs = [
+      pkgs.gptfdisk
+      pkgs.mtools
+      pkgs.gawk
+      pkgs.coreutils
+      pkgs.diffutils
+    ];
+  }
   ''
     set -euo pipefail
     cp ${disk.diskImage}/disk.img disk.img

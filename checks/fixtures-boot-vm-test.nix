@@ -41,7 +41,13 @@
 # `machine.succeed`/`wait_for_unit` actually talk over; SSH is nixrescue's
 # OWN additional concern, not a prerequisite of the test driver itself).
 
-{ pkgs, lib, nixpkgs, mkEfiDisk, mkBrokenDisk }:
+{
+  pkgs,
+  lib,
+  nixpkgs,
+  mkEfiDisk,
+  mkBrokenDisk,
+}:
 
 let
   makeSquashfs = pkgs.callPackage (nixpkgs + "/nixos/lib/make-squashfs.nix");
@@ -64,23 +70,23 @@ pkgs.testers.nixosTest {
       # entirely outside this module's own option tree.
       toplevel = config.system.build.toplevel;
 
-      builtUki = pkgs.runCommand "nixtest-fixtures-boot-test-uki"
-        { nativeBuildInputs = [ pkgs.systemdUkify ]; }
-        ''
-          cmdline="init=${toplevel}/init $(cat ${toplevel}/kernel-params)"
-          # `ukify` reads `/usr/lib/os-release` off the BUILD HOST by
-          # default when `--os-release` is not given -- nonexistent inside
-          # the build sandbox. Point it at the toplevel's own copy instead,
-          # exactly nixboot's own `modules/extra-entries.nix` does.
-          osrel=()
-          [ -e "${toplevel}/etc/os-release" ] && osrel=(--os-release="@${toplevel}/etc/os-release")
-          ukify build \
-            --linux="${toplevel}/kernel" \
-            --initrd="${toplevel}/initrd" \
-            --cmdline="$cmdline" \
-            "''${osrel[@]}" \
-            --output="$out"
-        '';
+      builtUki =
+        pkgs.runCommand "nixtest-fixtures-boot-test-uki" { nativeBuildInputs = [ pkgs.systemdUkify ]; }
+          ''
+            cmdline="init=${toplevel}/init $(cat ${toplevel}/kernel-params)"
+            # `ukify` reads `/usr/lib/os-release` off the BUILD HOST by
+            # default when `--os-release` is not given -- nonexistent inside
+            # the build sandbox. Point it at the toplevel's own copy instead,
+            # exactly nixboot's own `modules/extra-entries.nix` does.
+            osrel=()
+            [ -e "${toplevel}/etc/os-release" ] && osrel=(--os-release="@${toplevel}/etc/os-release")
+            ukify build \
+              --linux="${toplevel}/kernel" \
+              --initrd="${toplevel}/initrd" \
+              --cmdline="$cmdline" \
+              "''${osrel[@]}" \
+              --output="$out"
+          '';
 
       rootSquashfs = makeSquashfs {
         storeContents = [ toplevel ];
@@ -93,7 +99,12 @@ pkgs.testers.nixosTest {
       efiDisk = mkEfiDisk {
         inherit pkgs lib;
         ukiFile = builtUki;
-        slots = [{ name = "root"; content = rootSquashfs; }];
+        slots = [
+          {
+            name = "root";
+            content = rootSquashfs;
+          }
+        ];
       };
 
       rootStoreDevice = builtins.elemAt efiDisk.slotDevices 0;
@@ -108,7 +119,10 @@ pkgs.testers.nixosTest {
       system.stateVersion = lib.trivial.release;
 
       environment.etc."nixtest-proof".text = "nixtest-fixtures-boot-proof\n";
-      environment.systemPackages = [ pkgs.cryptsetup pkgs.e2fsprogs ];
+      environment.systemPackages = [
+        pkgs.cryptsetup
+        pkgs.e2fsprogs
+      ];
 
       # `/nix/store` mounted DIRECTLY off the squashfs slot, read-only --
       # no overlay, unlike nixrescue's own rescue image. NixOS's own

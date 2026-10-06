@@ -111,28 +111,29 @@
 #                            `populatedConfig` actually set it to something (see
 #                            "populated-config-is-not-vacuous" below): a fact left at its empty
 #                            default would pass the plain-data scan trivially, proving nothing.
-{ lib
-, nixpkgs
-, system
-, label
-, modulePath
-, bareStubs
-, populatedConfig
-, extraSurfaces ? [ ]
-, factPaths ? [ ]
+{
+  lib,
+  nixpkgs,
+  system,
+  label,
+  modulePath,
+  bareStubs,
+  populatedConfig,
+  extraSurfaces ? [ ],
+  factPaths ? [ ],
 }:
 
 let
   check = name: ok: detail: { inherit name ok detail; };
 
   isCommentLine = line: builtins.match "[ \t]*#.*" line != null;
-  stripComments = src:
-    lib.concatStringsSep "\n"
-      (lib.filter (l: !(isCommentLine l)) (lib.splitString "\n" src));
+  stripComments =
+    src: lib.concatStringsSep "\n" (lib.filter (l: !(isCommentLine l)) (lib.splitString "\n" src));
 
   moduleSrc = stripComments (builtins.readFile modulePath);
 
-  evalNixosModules = modules:
+  evalNixosModules =
+    modules:
     (import (nixpkgs + "/nixos/lib/eval-config.nix") {
       inherit system modules;
     }).config;
@@ -155,24 +156,40 @@ let
   allSurfaces = baseSurfaces ++ extraSurfaces;
 
   cfg-bare = evalNixosModules [ bareStubs ];
-  cfg-module-alone = evalNixosModules [ modulePath bareStubs populatedConfig ];
+  cfg-module-alone = evalNixosModules [
+    modulePath
+    bareStubs
+    populatedConfig
+  ];
 
   # A deliberately broken stand-in, used ONLY to prove the checks below have teeth -- never
   # composed alongside the real module under test, and never exported by any flake in this
   # family. Its own namespace (`purityCheckDecoy`) can never collide with a real option.
-  decoyModule = { config, lib, pkgs, ... }: {
-    options.purityCheckDecoy.enable =
-      lib.mkEnableOption "decoy, for this fixture's own meta-tests -- never a real module";
-    config = lib.mkIf config.purityCheckDecoy.enable (lib.mkMerge (
-      [
-        { systemd.services.purity-check-decoy-unit.script = "exit 0"; }
-        { environment.systemPackages = [ pkgs.hello ]; }
-      ]
-      ++ map (s: s.decoy) extraSurfaces
-    ));
-  };
+  decoyModule =
+    {
+      config,
+      lib,
+      pkgs,
+      ...
+    }:
+    {
+      options.purityCheckDecoy.enable = lib.mkEnableOption "decoy, for this fixture's own meta-tests -- never a real module";
+      config = lib.mkIf config.purityCheckDecoy.enable (
+        lib.mkMerge (
+          [
+            { systemd.services.purity-check-decoy-unit.script = "exit 0"; }
+            { environment.systemPackages = [ pkgs.hello ]; }
+          ]
+          ++ map (s: s.decoy) extraSurfaces
+        )
+      );
+    };
 
-  cfg-decoy-alone = evalNixosModules [ bareStubs decoyModule { purityCheckDecoy.enable = true; } ];
+  cfg-decoy-alone = evalNixosModules [
+    bareStubs
+    decoyModule
+    { purityCheckDecoy.enable = true; }
+  ];
 
   # The load-bearing pair, run for EVERY surface (base and extra alike): the eval-diff proof
   # itself, and the meta-test proving that proof has teeth. Neither reads the module's source
@@ -181,11 +198,13 @@ let
   evalDiffChecks = s: [
     (check "${label}-purity/alone-never-changes-${s.path}"
       (s.value cfg-module-alone == s.value cfg-bare)
-      "composing this module alone (with a realistic, non-default use of its own options) changed ${s.path} vs. the identical system without it -- got: ${builtins.toJSON (s.value cfg-module-alone)}, expected: ${builtins.toJSON (s.value cfg-bare)}")
+      "composing this module alone (with a realistic, non-default use of its own options) changed ${s.path} vs. the identical system without it -- got: ${builtins.toJSON (s.value cfg-module-alone)}, expected: ${builtins.toJSON (s.value cfg-bare)}"
+    )
 
     (check "${label}-purity/mechanism-catches-a-${s.path}-change (meta-test)"
       (s.value cfg-decoy-alone != s.value cfg-bare)
-      "a decoy module that DOES change ${s.path} was not caught by this comparison -- the comparison itself is what's broken, not the module under test")
+      "a decoy module that DOES change ${s.path} was not caught by this comparison -- the comparison itself is what's broken, not the module under test"
+    )
   ];
 
   # The cheap, fast-failing companion -- BASE SURFACES ONLY. Deliberately not run against
@@ -195,9 +214,9 @@ let
   # literal scan cannot tell that apart from an actual write. See the header for the real false
   # positive this scoping exists to avoid.
   sourceScanChecks = s: [
-    (check "${label}-purity/source-never-mentions-${s.path}"
-      (!(lib.hasInfix s.path moduleSrc))
-      "${modulePath}'s source text now contains the literal string \"${s.path}\"")
+    (check "${label}-purity/source-never-mentions-${s.path}" (
+      !(lib.hasInfix s.path moduleSrc)
+    ) "${modulePath}'s source text now contains the literal string \"${s.path}\"")
   ];
 
   # ── Plain-data facts: what the table publishes must be readable without building anything ──
@@ -211,18 +230,25 @@ let
   # reports WHICH attribute is impure instead of only that something is.
   #
   # Returns the offending paths, so an empty list means plain data.
-  impureFactPaths = prefix: v:
+  impureFactPaths =
+    prefix: v:
     if builtins.isAttrs v then
-      (if v ? outPath || v ? drvPath || (v.type or null) == "derivation"
-      then [ "${prefix} (a derivation -- reading this fact forces a build)" ]
-      else lib.concatLists (lib.mapAttrsToList (n: sub: impureFactPaths "${prefix}.${n}" sub) v))
+      (
+        if v ? outPath || v ? drvPath || (v.type or null) == "derivation" then
+          [ "${prefix} (a derivation -- reading this fact forces a build)" ]
+        else
+          lib.concatLists (lib.mapAttrsToList (n: sub: impureFactPaths "${prefix}.${n}" sub) v)
+      )
     else if builtins.isList v then
       lib.concatLists (lib.imap0 (i: sub: impureFactPaths "${prefix}[${toString i}]" sub) v)
-    else if builtins.isFunction v then [ "${prefix} (a function)" ]
-    else if builtins.isPath v then [ "${prefix} (a path -- copies the file into the store)" ]
+    else if builtins.isFunction v then
+      [ "${prefix} (a function)" ]
+    else if builtins.isPath v then
+      [ "${prefix} (a path -- copies the file into the store)" ]
     else if builtins.isString v && builtins.hasContext v then
       [ "${prefix} (a string carrying store context)" ]
-    else [ ];
+    else
+      [ ];
 
   # A fact path left at its empty/null default is not a violation the scan above can see -- an
   # empty attrset IS plain data -- but it means `populatedConfig` never actually exercised this
@@ -232,33 +258,34 @@ let
   # hardcoded path to every entry in `factPaths`.
   isVacuous = v: v == { } || v == [ ] || v == null || v == "";
 
-  factChecks = path:
+  factChecks =
+    path:
     let
       v = lib.getAttrFromPath (lib.splitString "." path) cfg-module-alone;
       bad = impureFactPaths path v;
     in
     [
-      (check "${label}-purity/${path}-is-plain-data"
-        (bad == [ ])
-        "`${path}` is not plain data, so this fact cannot be read without dragging a build in behind it: ${lib.concatStringsSep ", " bad}. Facts must be strings (without store context), numbers, bools, null, or lists/attrsets of those.")
+      (check "${label}-purity/${path}-is-plain-data" (bad == [ ])
+        "`${path}` is not plain data, so this fact cannot be read without dragging a build in behind it: ${lib.concatStringsSep ", " bad}. Facts must be strings (without store context), numbers, bools, null, or lists/attrsets of those."
+      )
 
-      (check "${label}-purity/${path}-populated-config-is-not-vacuous"
-        (!(isVacuous v))
-        "`${path}` is still empty/null/blank even with `populatedConfig` applied -- the plain-data check above for this path passed by having nothing to look at. Pass a `populatedConfig` that actually sets `${path}` to something.")
+      (check "${label}-purity/${path}-populated-config-is-not-vacuous" (!(isVacuous v))
+        "`${path}` is still empty/null/blank even with `populatedConfig` applied -- the plain-data check above for this path passed by having nothing to look at. Pass a `populatedConfig` that actually sets `${path}` to something."
+      )
     ];
 
   # One decoy covers every fact path -- the mechanism is identical for all of them, so a single
   # proof that a derivation-carrying value is rejected proves the scan has teeth.
-  factMetaChecks =
-    lib.optional (factPaths != [ ])
-      (check "${label}-purity/mechanism-catches-a-non-plain-fact (meta-test)"
-        (impureFactPaths "decoy" { welded = (import nixpkgs { inherit system; }).hello; } != [ ])
-        "a decoy fact value carrying a real derivation was accepted by the plain-data scan -- the scan itself is broken, not the table under test");
+  factMetaChecks = lib.optional (factPaths != [ ]) (
+    check "${label}-purity/mechanism-catches-a-non-plain-fact (meta-test)"
+      (impureFactPaths "decoy" { welded = (import nixpkgs { inherit system; }).hello; } != [ ])
+      "a decoy fact value carrying a real derivation was accepted by the plain-data scan -- the scan itself is broken, not the table under test"
+  );
 in
 [
-  (check "${label}-purity/no-pkgs-argument"
-    (!(lib.functionArgs (import modulePath) ? pkgs))
-    "${modulePath}'s own module function now binds a `pkgs` argument -- pure-data tables in this family never take one")
+  (check "${label}-purity/no-pkgs-argument" (!(lib.functionArgs (import modulePath) ? pkgs))
+    "${modulePath}'s own module function now binds a `pkgs` argument -- pure-data tables in this family never take one"
+  )
 ]
 ++ lib.concatMap sourceScanChecks baseSurfaces
 ++ lib.concatMap evalDiffChecks allSurfaces
@@ -267,5 +294,6 @@ in
 ++ [
   (check "${label}-purity/functionArgs-mechanism-catches-a-pkgs-argument (meta-test)"
     (lib.functionArgs decoyModule ? pkgs)
-    "the decoy module (which binds `pkgs` itself) was not detected by functionArgs -- the mechanism itself is broken")
+    "the decoy module (which binds `pkgs` itself) was not detected by functionArgs -- the mechanism itself is broken"
+  )
 ]

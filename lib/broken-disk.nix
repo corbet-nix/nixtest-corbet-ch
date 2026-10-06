@@ -48,14 +48,15 @@
 # (see this flake's own top-level README on why nixtest is fixtures, never
 # a runner).
 
-{ device ? "/dev/vdb"
-, filesystem ? "ext4"
-, passphrase ? "nixtest-broken-disk-passphrase"
-, mapperName ? "nixtest-broken-disk"
-, mountPoint ? "/mnt/nixtest-broken-disk"
-, markerName ? "proof.txt"
-, markerContent ? "hello-from-nixtest-broken-disk"
-, diskSizeMiB ? 300
+{
+  device ? "/dev/vdb",
+  filesystem ? "ext4",
+  passphrase ? "nixtest-broken-disk-passphrase",
+  mapperName ? "nixtest-broken-disk",
+  mountPoint ? "/mnt/nixtest-broken-disk",
+  markerName ? "proof.txt",
+  markerContent ? "hello-from-nixtest-broken-disk",
+  diskSizeMiB ? 300,
 }:
 
 let
@@ -68,15 +69,19 @@ let
     vfat = "mkfs.vfat";
   };
   knownFilesystemNames = builtins.concatStringsSep ", " (builtins.attrNames mkfsCommands);
-  mkfsCommand = mkfsCommands.${filesystem} or (throw
-    "nixtest.mkBrokenDisk: no mkfs command known for filesystem '${filesystem}' -- pass one of ${knownFilesystemNames} (or extend the list in lib/broken-disk.nix)");
+  mkfsCommand =
+    mkfsCommands.${filesystem}
+      or (throw "nixtest.mkBrokenDisk: no mkfs command known for filesystem '${filesystem}' -- pass one of ${knownFilesystemNames} (or extend the list in lib/broken-disk.nix)");
 in
 {
   inherit device diskSizeMiB;
 
   # Add to the caller's own `boot.kernelModules` -- a plain list, safe to
   # concatenate (`++`) with whatever else the node already needs.
-  kernelModules = [ "dm-crypt" "dm_mod" ];
+  kernelModules = [
+    "dm-crypt"
+    "dm_mod"
+  ];
 
   # `diskSizeMiB` above is what to add to the caller's own
   # `virtualisation.emptyDiskImages` (a plain int, in MiB) -- see this

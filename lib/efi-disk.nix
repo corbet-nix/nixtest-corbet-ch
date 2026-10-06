@@ -67,24 +67,25 @@
 # a host that already has firmware state, not standing up a *disposable*
 # one for a test that starts from none).
 
-{ pkgs
-, lib
-, ukiFile # A single built UKI (or any one .efi payload) -- placed at the
+{
+  pkgs,
+  lib,
+  ukiFile, # A single built UKI (or any one .efi payload) -- placed at the
   # UEFI removable-media fallback path. Build it however the caller likes;
   # this fixture does not build or sign one itself (see this file's own
   # header on why nixboot's `ukify`/`sbsign` pipeline stays out of here).
-, espSizeMiB ? null # Override the ESP's size. Left null (the default), the
+  espSizeMiB ? null, # Override the ESP's size. Left null (the default), the
   # size is computed at BUILD time from the actual bytes of `ukiFile` plus
   # every `extraEspFiles` entry, with 16 MiB headroom -- the same headroom
   # nixrescue's own original harness used, chosen empirically there and
   # kept here rather than re-guessed.
-, extraEspFiles ? { } # Attrset of ESP-relative path -> a file or derivation
+  extraEspFiles ? { }, # Attrset of ESP-relative path -> a file or derivation
   # to place there via `mcopy`, e.g. `{ "EFI/nixrescue/current" =
   # pkgs.writeText "pointer" "slot-b"; }`. This fixture names no
   # consumer-specific path itself -- nixrescue's own pointer-file
   # convention belongs to nixrescue, not here. Every needed parent
   # directory (`EFI`, `EFI/nixrescue`, ...) is created automatically.
-, slots ? [ ] # Optional list of `{ name, sizeMiB ? null, content ? null }`.
+  slots ? [ ], # Optional list of `{ name, sizeMiB ? null, content ? null }`.
   # Each becomes its own raw GPT partition placed after the ESP, in the
   # order given. `content`, if set, is `dd`'d onto the partition verbatim
   # (a squashfs, or any other raw image); its size is auto-computed the
@@ -100,14 +101,20 @@ let
   #    get built). `slots` is a plain list of attrsets, not a submodule, so
   #    `content`/`sizeMiB` are filled in here rather than required on every
   #    entry -- everything downstream can then trust both keys exist. ─────
-  slotsChecked = lib.imap1
-    (i: rawSlot:
-      let slot = { content = null; sizeMiB = null; } // rawSlot; in
-      if slot.content == null && slot.sizeMiB == null then
-        throw "nixtest.mkEfiDisk: slots.${toString (i - 1)} (\"${slot.name}\") has neither `content` nor `sizeMiB` -- a deliberately-empty/corrupt slot still needs an explicit size; a real slot's size can instead be left to auto-compute from its `content`."
-      else
-        slot)
-    slots;
+  slotsChecked = lib.imap1 (
+    i: rawSlot:
+    let
+      slot = {
+        content = null;
+        sizeMiB = null;
+      }
+      // rawSlot;
+    in
+    if slot.content == null && slot.sizeMiB == null then
+      throw "nixtest.mkEfiDisk: slots.${toString (i - 1)} (\"${slot.name}\") has neither `content` nor `sizeMiB` -- a deliberately-empty/corrupt slot still needs an explicit size; a real slot's size can instead be left to auto-compute from its `content`."
+    else
+      slot
+  ) slots;
 
   # ── size expressions: a plain number when the caller overrides, a
   #    build-time `stat`-driven arithmetic expansion otherwise. Either form
@@ -115,10 +122,9 @@ let
   #    after a `+` in an sgdisk `-n` argument, so callers of this
   #    expression never need to know which case they got. ─────────────────
   byteSumExpr = files: "(0" + lib.concatMapStrings (f: " + $(stat -c%s ${f})") files + ")";
-  mibExpr = { override, byteFiles }:
-    if override != null
-    then toString override
-    else "$(( ${byteSumExpr byteFiles} / 1048576 + 16 ))";
+  mibExpr =
+    { override, byteFiles }:
+    if override != null then toString override else "$(( ${byteSumExpr byteFiles} / 1048576 + 16 ))";
 
   espSizeExpr = mibExpr {
     override = espSizeMiB;
@@ -127,7 +133,8 @@ let
 
   # ── every directory that has to exist on the ESP before mcopy can place
   #    a file into it, shallowest first so `mmd` never has to guess ─────────
-  dirAncestors = path:
+  dirAncestors =
+    path:
     let
       parts = lib.filter (s: s != "") (lib.splitString "/" path);
       n = lib.length parts;
@@ -135,40 +142,50 @@ let
     lib.genList (i: lib.concatStringsSep "/" (lib.take (i + 1) parts)) (if n == 0 then 0 else n - 1);
 
   espTargets = [ "EFI/BOOT/BOOTX64.EFI" ] ++ lib.attrNames extraEspFiles;
-  neededEspDirs =
-    lib.sort (a: b: lib.length (lib.splitString "/" a) < lib.length (lib.splitString "/" b))
-      (lib.unique (lib.concatMap dirAncestors espTargets));
+  neededEspDirs = lib.sort (
+    a: b: lib.length (lib.splitString "/" a) < lib.length (lib.splitString "/" b)
+  ) (lib.unique (lib.concatMap dirAncestors espTargets));
 
   slotPartNum = i: i + 1; # partition 1 is always the ESP
 
-  slotSizeDecls = lib.concatStrings (lib.imap1
-    (i: slot: ''
-      slotSizeMiB${toString i}=${mibExpr {
-        override = slot.sizeMiB;
-        byteFiles = lib.optional (slot.content != null) slot.content;
-      }}
-    '')
-    slotsChecked);
+  slotSizeDecls = lib.concatStrings (
+    lib.imap1 (i: slot: ''
+      slotSizeMiB${toString i}=${
+        mibExpr {
+          override = slot.sizeMiB;
+          byteFiles = lib.optional (slot.content != null) slot.content;
+        }
+      }
+    '') slotsChecked
+  );
 
-  partitionDecls = lib.concatStrings (lib.imap1
-    (i: slot: ''
+  partitionDecls = lib.concatStrings (
+    lib.imap1 (i: slot: ''
       sgdisk -n "${toString (slotPartNum i)}:0:+''${slotSizeMiB${toString i}}MiB" -t ${toString (slotPartNum i)}:8300 -c ${toString (slotPartNum i)}:${lib.escapeShellArg slot.name} disk.img
-    '')
-    slotsChecked);
+    '') slotsChecked
+  );
 
-  ddDecls = lib.concatStrings (lib.imap1
-    (i: slot:
-      let partNum = slotPartNum i; in
+  ddDecls = lib.concatStrings (
+    lib.imap1 (
+      i: slot:
+      let
+        partNum = slotPartNum i;
+      in
       ''
         p${toString partNum}=$(sgdisk -i ${toString partNum} disk.img | awk '/^First sector:/ {print $3}')
-      '' + (
-        if slot.content != null then ''
-          dd if=${slot.content} of=disk.img bs=512 seek="$p${toString partNum}" conv=notrunc status=none
-        '' else ''
-          echo "nixtest mkEfiDisk: slot '${slot.name}' (partition ${toString partNum}) left zero-filled on purpose -- no content given, i.e. an intentionally corrupt/absent slot" 1>&2
-        ''
-      ))
-    slotsChecked);
+      ''
+      + (
+        if slot.content != null then
+          ''
+            dd if=${slot.content} of=disk.img bs=512 seek="$p${toString partNum}" conv=notrunc status=none
+          ''
+        else
+          ''
+            echo "nixtest mkEfiDisk: slot '${slot.name}' (partition ${toString partNum}) left zero-filled on purpose -- no content given, i.e. an intentionally corrupt/absent slot" 1>&2
+          ''
+      )
+    ) slotsChecked
+  );
 
   # NOTE: the per-slot piece below is built as an INDENTED (''...'') string
   # specifically so `''$` can escape the literal `${` a bash reference
@@ -178,48 +195,56 @@ let
   # together afterwards (as below) needs no further escaping either way,
   # since interpolating a STRING VALUE just inserts its characters
   # verbatim, never re-parses them.
-  slotSizeRefsBash = lib.concatStrings (lib.imap1
-    (i: _: '' + ''${slotSizeMiB${toString i}}'')
-    slotsChecked);
+  slotSizeRefsBash = lib.concatStrings (
+    lib.imap1 (i: _: "+ \${slotSizeMiB${toString i}}") slotsChecked
+  );
 
   diskSizeExpr = "$(( 2 + ${espSizeExpr}${slotSizeRefsBash} ))";
 
   espDirDecls = lib.concatMapStringsSep "\n" (d: "mmd -i esp.img ::${d}") neededEspDirs;
-  extraEspFileCopies = lib.concatStringsSep "\n"
-    (lib.mapAttrsToList (dest: src: "mcopy -i esp.img ${src} ::${dest}") extraEspFiles);
+  extraEspFileCopies = lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (dest: src: "mcopy -i esp.img ${src} ::${dest}") extraEspFiles
+  );
 
-  diskImage = pkgs.runCommand "nixtest-efi-disk"
-    {
-      nativeBuildInputs = [ pkgs.gptfdisk pkgs.dosfstools pkgs.mtools pkgs.gawk pkgs.coreutils ];
-    }
-    ''
-      set -euo pipefail
+  diskImage =
+    pkgs.runCommand "nixtest-efi-disk"
+      {
+        nativeBuildInputs = [
+          pkgs.gptfdisk
+          pkgs.dosfstools
+          pkgs.mtools
+          pkgs.gawk
+          pkgs.coreutils
+        ];
+      }
+      ''
+        set -euo pipefail
 
-      espSizeMiB=${espSizeExpr}
-      ${slotSizeDecls}
+        espSizeMiB=${espSizeExpr}
+        ${slotSizeDecls}
 
-      truncate -s "''${espSizeMiB}MiB" esp.img
-      mkfs.vfat -F32 -n NIXTEST esp.img
-      ${espDirDecls}
-      mcopy -i esp.img ${ukiFile} ::EFI/BOOT/BOOTX64.EFI
-      ${extraEspFileCopies}
+        truncate -s "''${espSizeMiB}MiB" esp.img
+        mkfs.vfat -F32 -n NIXTEST esp.img
+        ${espDirDecls}
+        mcopy -i esp.img ${ukiFile} ::EFI/BOOT/BOOTX64.EFI
+        ${extraEspFileCopies}
 
-      diskSizeMiB=${diskSizeExpr}
-      truncate -s "''${diskSizeMiB}MiB" disk.img
+        diskSizeMiB=${diskSizeExpr}
+        truncate -s "''${diskSizeMiB}MiB" disk.img
 
-      sgdisk -o disk.img
-      sgdisk -n "1:0:+''${espSizeMiB}MiB" -t 1:ef00 -c 1:NIXTEST-ESP disk.img
-      ${partitionDecls}
-      sgdisk -p disk.img 1>&2
+        sgdisk -o disk.img
+        sgdisk -n "1:0:+''${espSizeMiB}MiB" -t 1:ef00 -c 1:NIXTEST-ESP disk.img
+        ${partitionDecls}
+        sgdisk -p disk.img 1>&2
 
-      p1=$(sgdisk -i 1 disk.img | awk '/^First sector:/ {print $3}')
-      dd if=esp.img of=disk.img bs=512 seek="$p1" conv=notrunc status=none
+        p1=$(sgdisk -i 1 disk.img | awk '/^First sector:/ {print $3}')
+        dd if=esp.img of=disk.img bs=512 seek="$p1" conv=notrunc status=none
 
-      ${ddDecls}
+        ${ddDecls}
 
-      mkdir -p $out
-      mv disk.img $out/disk.img
-    '';
+        mkdir -p $out
+        mv disk.img $out/disk.img
+      '';
 in
 {
   inherit diskImage;

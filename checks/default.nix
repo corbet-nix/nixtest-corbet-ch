@@ -20,14 +20,27 @@
 #                                   squashfs slot, and (on the same node,
 #                                   once it's up) `lib/broken-disk.nix`'s
 #                                   format-then-rediscover round trip.
+#   leak-self-test.nix          -- `lib.mkLeakCheck` run against this repo's
+#                                   own source; must pass. The pattern list
+#                                   itself and the deliberately-dirty fixture
+#                                   directory are excluded.
+#   leak-detects-test.nix       -- the meta-test: the same scanner must fail
+#                                   (exit 1, printing file:line) on a dirty
+#                                   fixture tree, and honour `exclude`.
+#   leak-neutral-test.nix       -- the other direction: neutral values in the
+#                                   same shape (documentation address, generic
+#                                   home path, the public author name) must
+#                                   NOT match.
 
 {
   pkgs,
   lib,
   nixpkgs,
+  src,
   mkEfiDisk,
   mkBrokenDisk,
   mkPurityChecks,
+  mkLeakCheck,
   system ? null,
 }:
 
@@ -66,5 +79,17 @@
       mkEfiDisk
       mkBrokenDisk
       ;
+  };
+
+  leak-check-self = import ./leak-self-test.nix {
+    inherit pkgs mkLeakCheck src;
+  };
+
+  leak-check-detects = import ./leak-detects-test.nix {
+    inherit pkgs;
+  };
+
+  leak-check-neutral = import ./leak-neutral-test.nix {
+    inherit pkgs;
   };
 }

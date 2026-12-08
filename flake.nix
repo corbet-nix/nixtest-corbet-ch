@@ -32,6 +32,17 @@
         mkEfiDisk = import ./lib/efi-disk.nix;
         mkBrokenDisk = import ./lib/broken-disk.nix;
         mkPurityChecks = import ./lib/purity.nix;
+
+        # A plain-function fixture that also takes `pkgs` from its caller, as
+        # the others do -- `lib/leak.nix` is a function of `{ pkgs }` returning
+        # `{ patterns; scan; mkLeakCheck; }`, so only the two supported entry
+        # points are surfaced here.
+        mkLeakCheck =
+          args:
+          (import ./lib/leak.nix { inherit (args) pkgs; }).mkLeakCheck (
+            builtins.removeAttrs args [ "pkgs" ]
+          );
+        leakPatterns = (import ./lib/leak.nix { pkgs = null; }).patterns;
       };
 
       checks = forAllSystems (
@@ -39,9 +50,11 @@
         import ./checks {
           pkgs = pkgsFor system;
           inherit lib nixpkgs system;
+          src = self;
           mkEfiDisk = self.lib.mkEfiDisk;
           mkBrokenDisk = self.lib.mkBrokenDisk;
           mkPurityChecks = self.lib.mkPurityChecks;
+          mkLeakCheck = self.lib.mkLeakCheck;
         }
       );
 

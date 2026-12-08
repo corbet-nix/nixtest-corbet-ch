@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# checks/fixtures/leak/dirty/private.txt
+#
+# Deliberately dirty fixture for `leak-check-detects`. This whole directory is
+# excluded from `leak-check-self`: it exists to contain exactly the values the
+# check must refuse, so that the check can be proven to fire rather than
+# assumed to work. Never imported by anything.
+address = 192.168.42.7
+home = /home/richc

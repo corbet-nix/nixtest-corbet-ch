@@ -1,7 +1,7 @@
 # nixtest
 
 Shared NixOS test **fixtures** for this project family — never a runner.
-Three, so far:
+Four, so far:
 
 - **`lib.mkEfiDisk`** (`lib/efi-disk.nix`) — assembles a raw GPT disk with a
   populated EFI System Partition, entirely inside the ordinary Nix build
@@ -50,6 +50,15 @@ Three, so far:
   facts can be read — by a tool, a renderer, an audit — without evaluating
   a system around them. A fact welded into a `systemd` unit's script can
   only be recovered by evaluating *and then text-parsing* a derivation.
+
+- **`lib.mkLeakCheck`** (`lib/leak.nix`) — given a source tree about to be
+  published, fails the build if it contains a value from one of this
+  family's shared private patterns: RFC 1918 and CGNAT addresses, a personal
+  home path, private hostnames, hardware serials, and private mail
+  addresses. The list is exported as `lib.leakPatterns` so consumers can
+  inspect it rather than guess; `lib/leak.nix` also exports the underlying
+  scanner so its own meta-tests can prove it fires. Public author URLs and
+  the name `Julian Y. Richard Corbet` are deliberately **not** patterns.
 
 ## Why this exists
 
@@ -127,40 +136,68 @@ in
 }
 ```
 
+### Leak check
+
+`mkLeakCheck` returns a derivation, so it lands directly under `checks`:
+
+```nix
+{
+  checks.x86_64-linux.leak-check = nixtest.lib.mkLeakCheck {
+    inherit pkgs;
+    src = self;
+    name = "leak-check";
+    # exclude = [ "docs/example-with-placeholders.md" ]; # relative to src
+    # extraPatterns = [ "acme-internal\\.example" ];     # appended, ERE
+  };
+}
+```
+
+It scans every regular file under `src` (skipping `.git` and `flake.lock`),
+prints `file:line:` for each hit, and fails the build on the first match.
+`exclude` entries are relative paths: a file is skipped exactly, a directory
+together with everything beneath it. `lib.leakPatterns` is the shared list.
+
 ## Outputs
 
 | Output | Contents |
 |--------|----------|
-| `lib.mkEfiDisk` / `lib.mkBrokenDisk` / `lib.mkPurityChecks` | Plain-function fixtures (no `nixosModules` — see above) |
-| `checks` | `eval-tests` (eval-time), `purity-fixture-test` (eval-time), `esp-contents-test` (build-time, no VM), `fixtures-boot-vm-test` (OVMF VM) |
+| `lib.mkEfiDisk` / `lib.mkBrokenDisk` / `lib.mkPurityChecks` / `lib.mkLeakCheck` | Plain-function fixtures (no `nixosModules` — see above) |
+| `lib.leakPatterns` | The shared private-pattern list `mkLeakCheck` scans for |
+| `checks` | `eval-tests` (eval-time), `purity-fixture-test` (eval-time), `esp-contents-test` (build-time, no VM), `fixtures-boot-vm-test` (OVMF VM), `leak-check-self` / `leak-check-detects` / `leak-check-neutral` (build-time, no VM) |
 | `formatter` | `nixfmt-rfc-style` |
 
 ## Testing this repo itself
 
-`nix flake check` runs four things: `checks/eval-tests.nix` (pure
+`nix flake check` runs seven things: `checks/eval-tests.nix` (pure
 eval-time — every validation `throw` in both fixtures, forced without
 building anything), `checks/purity-fixture-test.nix` (the vendored purity
 harness's own self-test: compliant, violator, and vacuous tables, both
 directions), `checks/esp-contents-test.nix` (build-time, no VM —
 the actual bytes `mkEfiDisk` places, extracted back out with the same
-tools and compared byte-for-byte against what this check handed it), and
+tools and compared byte-for-byte against what this check handed it),
 `checks/fixtures-boot-vm-test.nix` (the one check that boots anything: a
 trivial NixOS toplevel, packed into a self-built UKI via `ukify` called
 directly — never through nixboot's own module, see that file's header —
 squashed onto a single slot, and booted through real OVMF firmware; the
 same VM then formats and rediscovers a synthetic broken disk via
-`mkBrokenDisk`, once it's up). A fixture library nobody has exercised is a
-liability, not an asset.
+`mkBrokenDisk`, once it's up), and the leak group — `leak-check-self`
+(this repo's own source must pass), `leak-check-detects` (a dirty fixture
+must fail, printing `file:line`, and `exclude` must suppress it), and
+`leak-check-neutral` (documentation addresses, a generic home path, and the
+public author name must not fire). A fixture library nobody has exercised
+is a liability, not an asset.
 
 ## Status
 
-Three fixtures ship as plain functions: `lib.mkEfiDisk` (UEFI disk assembly),
-`lib.mkBrokenDisk` (synthetic broken disk), and `lib.mkPurityChecks` (vendored
-purity harness, consumed by `nixiac` today). The remaining planned consumers
-(`nixboot`, `nixrescue`, `nixnas`, `nixstorage`, `nixvault`, `nixwatch`) are
-not wired up yet. `eval-tests` and `purity-fixture-test` assert at evaluation
-time; `esp-contents-test` executes at build time and `fixtures-boot-vm-test`
-boots a real OVMF VM — both prove only on Crow, so VM validation is pending.
+Four fixtures ship as plain functions: `lib.mkEfiDisk` (UEFI disk assembly),
+`lib.mkBrokenDisk` (synthetic broken disk), `lib.mkPurityChecks` (vendored
+purity harness, consumed by `nixiac` today), and `lib.mkLeakCheck` (shared
+private-pattern scan). The remaining planned consumers (`nixboot`,
+`nixrescue`, `nixnas`, `nixstorage`, `nixvault`, `nixwatch`) are not wired up
+yet. `eval-tests` and `purity-fixture-test` assert at evaluation time;
+`esp-contents-test` and the leak checks execute at build time, and
+`fixtures-boot-vm-test` boots a real OVMF VM — both prove only on Crow, so VM
+validation is pending.
 
 ## Licence
 

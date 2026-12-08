@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# checks/fixtures/leak/clean/neutral.txt
+#
+# Neutral counterpart to ../dirty/private.txt: same shapes, none of them the
+# private values the shared pattern list guards. Used by `leak-check-neutral`
+# and as the clean half of `leak-check-detects`.
+address = 192.0.2.10
+home = /home/user
+author = Julian Y. Richard Corbet

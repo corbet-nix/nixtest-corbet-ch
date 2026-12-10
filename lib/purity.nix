@@ -222,7 +222,7 @@ let
   # ── Plain-data facts: what the table publishes must be readable without building anything ──
   #
   # ⚠ WHY THIS IS A STRUCTURAL SCAN AND NOT `fromJSON (toJSON v) == v`. The round-trip form was
-  # tried first and is unusable, measured here 2026-07-30: `toJSON` on a value containing a
+  # tried first and is unusable, as measured: `toJSON` on a value containing a
   # derivation returns a string CARRYING STORE CONTEXT, `fromJSON` then refuses it outright
   # ("the string '...' is not allowed to refer to a store path"), and `builtins.tryEval` does
   # NOT catch that -- tryEval only intercepts `throw` and `assert`, so this aborted the whole

@@ -34,16 +34,30 @@
         mkPurityChecks = import ./lib/purity.nix;
 
         # A plain-function fixture that also takes `pkgs` from its caller, as
-        # the others do -- `lib/leak.nix` is a function of `{ pkgs }` returning
-        # `{ patterns; scan; mkLeakCheck; }`, so only the two supported entry
-        # points are surfaced here.
+        # the others do. `lib/leak.nix` is a function of `{ pkgs }` returning
+        # `{ scan; mkLeakCheck; }`; only `mkLeakCheck` is surfaced here, and
+        # the scanner itself is the `leak-scan` package below. The flake holds
+        # no pattern list: every caller supplies its own pattern file.
         mkLeakCheck =
           args:
           (import ./lib/leak.nix { inherit (args) pkgs; }).mkLeakCheck (
             builtins.removeAttrs args [ "pkgs" ]
           );
-        leakPatterns = (import ./lib/leak.nix { pkgs = null; }).patterns;
       };
+
+      # The scanner as a command: `nix run <nixtest>#leak-scan -- --patterns FILE .`
+      packages = forAllSystems (system: {
+        leak-scan = (import ./lib/leak.nix { pkgs = pkgsFor system; }).scan;
+        default = self.packages.${system}.leak-scan;
+      });
+
+      apps = forAllSystems (system: {
+        leak-scan = {
+          type = "app";
+          program = "${self.packages.${system}.leak-scan}/bin/leak-scan";
+        };
+        default = self.apps.${system}.leak-scan;
+      });
 
       checks = forAllSystems (
         system:
@@ -55,6 +69,7 @@
           mkBrokenDisk = self.lib.mkBrokenDisk;
           mkPurityChecks = self.lib.mkPurityChecks;
           mkLeakCheck = self.lib.mkLeakCheck;
+          leak-scan = self.packages.${system}.leak-scan;
         }
       );
 

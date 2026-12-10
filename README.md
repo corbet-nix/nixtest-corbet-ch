@@ -17,19 +17,20 @@ Four fixtures ship:
 | `lib.mkEfiDisk` | `lib/efi-disk.nix` | Raw GPT disk with an ESP and optional slot partitions; returns a derivation, device paths and a `nixosTest` node fragment |
 | `lib.mkBrokenDisk` | `lib/broken-disk.nix` | Two shell scripts plus a disk size and kernel-module list, for use inside a booted `nixosTest` node |
 | `lib.mkPurityChecks` | `lib/purity.nix` | Checks that a caller's module is pure data; returns check records |
-| `lib.mkLeakCheck` | `lib/leak.nix` | Build-time scan of a source tree for shared private patterns |
+| `lib.mkLeakCheck` | `lib/leak.nix`, `tools/leak-scan` | Build-time scan of a source tree for the private values a caller's own pattern file names |
 
 ## Flake outputs
 
 | Output | Contents |
 |--------|----------|
-| `lib` | `mkEfiDisk`, `mkBrokenDisk`, `mkPurityChecks`, `mkLeakCheck`, and `leakPatterns` |
-| `checks` | The seven checks described under [Checks and tests](#checks-and-tests) |
+| `lib` | `mkEfiDisk`, `mkBrokenDisk`, `mkPurityChecks` and `mkLeakCheck` |
+| `packages`, `apps` | `leak-scan`, the scanner as a command (also `default`) |
+| `checks` | The six checks described under [Checks and tests](#checks-and-tests) |
 | `formatter` | `nixfmt-rfc-style` |
 
-The flake defines no `packages`, `nixosModules`, `homeManagerModules` or
-`systemManagerModules` output. `checks` and `formatter` are defined for
-`x86_64-linux` only.
+The flake defines no `nixosModules`, `homeManagerModules` or
+`systemManagerModules` output. `packages`, `apps`, `checks` and `formatter` are
+defined for `x86_64-linux` only.
 
 ## Fixtures
 
@@ -142,31 +143,63 @@ with an empty `populatedConfig`.
 | `extraSurfaces` | list of `{ path; value; decoy; }` | `[ ]` | Additional surfaces to compare and to test with the decoy |
 | `factPaths` | list of strings | `[ ]` | Dotted option paths that must evaluate to plain data and be populated |
 
-### `lib.mkLeakCheck` and `lib.leakPatterns`
+### `leak-scan` and `lib.mkLeakCheck`
 
-`lib.mkLeakCheck` returns a derivation that scans a source tree and fails the
-build if any shared private pattern appears. The scan is a text scan, not an
-information-flow proof: a value that is split, encoded or generated at
-evaluation time is not detected.
+`tools/leak-scan` is one Python 3 file with no dependencies. It finds private
+values in a directory, in a git revision, or in the history of a repository,
+and it knows none of them: **every pattern comes from a file the caller
+supplies** (`--patterns FILE` or `$LEAK_PATTERNS_FILE`). A pattern list that
+names a private host would itself be the leak, so this public repository holds
+none; the list belongs to the deployment that owns the values and CI passes it
+in. A pattern file with no pattern is refused, so a scan with nothing to look
+for cannot pass.
 
-`lib.leakPatterns` is the shared list of extended regular expressions, exposed
-read-only so that consumers can inspect it instead of duplicating it. The
-patterns cover private IPv4 ranges, a personal home path and account name,
-private hostnames, hardware serials and private mail addresses. Public author
-URLs and the public author name are deliberately not patterns.
+```sh
+nix run git+https://git.corbet.ch/corbet-nix/nixtest-corbet-ch.git#leak-scan -- --patterns "$LEAK_PATTERNS_FILE" .
+```
+
+| Mode | Command | Reads |
+|------|---------|-------|
+| tree | `leak-scan DIR` | the files under `DIR` (not `.git`); a symlink counts as its target text |
+| revision | `leak-scan --git REPO --rev REV` | the tree of `REV` through `git cat-file`; the working tree is never touched |
+| history | `leak-scan --history REPO --rev REV` | every line a commit added and every commit message reachable from `REV`: per kind the commits, the lines, and the first and last commit |
+| sweep | `leak-scan --sweep PARENT [--history]` | one summary row per git repository directly under `PARENT` (default revision `origin/main`) |
+
+Pattern file (one directive per line, `#` starts a comment):
+
+| Line | Meaning |
+|------|---------|
+| `<kind> <regex>` | a pattern; `<kind>` is a lowercase word such as `host` or `address`, `<regex>` a Python regular expression that runs to the end of the line |
+| `@ignore-path <glob>` | files whose path matches are never scanned |
+| `@allow-line <kind> <regex>` | a line that matches is not reported for that kind (licence and authorship lines) |
+
+Allow-list: `.leak-allow` at the root of the scanned tree (or `--allow FILE`),
+one line per exception: `<path-glob> <kind|*> <reason>`. The reason is
+mandatory and the file is public text: name paths and kinds, never the private
+value. An entry that matches nothing is reported as `stale-allow`, so the list
+cannot rot.
+
+Output is `path:line: kind: excerpt`, sorted, with every matched string and
+every matched part of a path replaced by `***` (`--reveal` prints them; line 0
+means the path itself matched). `--format json` gives the same findings for
+tools. Exit status: 0 clean, 1 findings, 2 usage or configuration error.
+
+`lib.mkLeakCheck` wraps the scanner in a derivation:
 
 | Argument | Type | Default | Purpose |
 |----------|------|---------|---------|
-| `name` | string | `"leak-check"` | Derivation name |
+| `pkgs` | package set | required | Packages for the scanner |
 | `src` | path or derivation | required | Source tree to scan |
-| `exclude` | list of strings | `[ ]` | Relative paths under `src` to skip; a file is skipped exactly, a directory with everything beneath it |
-| `extraPatterns` | list of strings | `[ ]` | Additional extended regular expressions, appended to the shared list |
+| `patternsFile` | path | required | The caller's pattern file; there is no default |
+| `allowFile` | path or `null` | `null` | Allow-list; `null` uses `.leak-allow` inside `src` |
+| `exclude` | list of strings | `[ ]` | Path globs under `src` to skip |
+| `name` | string | `"leak-check"` | Derivation name |
 
-The scanner walks every regular file under `src`, skipping `.git` directories
-and the top-level `flake.lock`, prints `file:line:matching-text` for each hit,
-and exits non-zero if any pattern matches. The internal module also
-returns a `scan` derivation used by this repository's own meta-tests; the
-flake's `lib` exposes only `mkLeakCheck` and `leakPatterns`.
+The scan is a text scan, not an information-flow proof: a value that is split,
+encoded or generated at evaluation time is not detected, and nothing the
+pattern file does not name is found. A pure flake check cannot read a private
+pattern file that lives outside the flake, so a repository normally runs the
+`leak-scan` command in its CI job and passes the file in from the runner.
 
 ## Option paths
 
@@ -234,16 +267,15 @@ pkgs.testers.nixosTest {
 ```
 
 `mkLeakCheck` returns a derivation, so it can be placed directly under
-`checks`:
+`checks` wherever the pattern file is reachable at evaluation time:
 
 ```nix
 {
   checks.x86_64-linux.leak-check = nixtest.lib.mkLeakCheck {
     inherit pkgs;
     src = self;
-    name = "leak-check";
+    patternsFile = ./path/to/leak-patterns.txt; # the caller's own list
     # exclude = [ "docs/example-with-placeholders.md" ];
-    # extraPatterns = [ "acme-internal\\.example" ];
   };
 }
 ```
@@ -286,7 +318,7 @@ Because the flake has no module outputs, consumers use the functions through
 
 ## Checks and tests
 
-The flake defines `checks` for `x86_64-linux` only. Seven check outputs exist:
+The flake defines `checks` for `x86_64-linux` only. Six check outputs exist:
 
 | Check | Kind | What it verifies |
 |-------|------|------------------|
@@ -294,9 +326,8 @@ The flake defines `checks` for `x86_64-linux` only. Seven check outputs exist:
 | `purity-fixture-test` | Evaluation-time assertions | Assertions over three `mkPurityChecks` runs (the passing check reports their count): a compliant table passes, a violating table trips every named check, and an empty `populatedConfig` trips the non-vacuous check. Each run performs three `eval-config.nix` evaluations; the assertions build nothing and boot nothing |
 | `esp-contents-test` | Build-time, no VM | Builds a disk with `extraEspFiles` and two slots, then extracts the ESP and both partitions with `sgdisk` and `mtools` and compares them byte-for-byte with the inputs, including an all-zero slot |
 | `fixtures-boot-vm-test` | Build-time NixOS VM | Boots a NixOS toplevel, packed into a UKI with `ukify` and squashed onto one slot, through real OVMF firmware; verifies the system marker and that `/nix/store` is the read-only squashfs slot; then runs the broken-disk format and cold-rediscover scripts on the same node |
-| `leak-check-self` | Build-time, no VM | Runs `mkLeakCheck` over this repository's own source; excludes `lib/leak.nix` and `checks/fixtures/leak` |
-| `leak-check-detects` | Build-time, no VM | Proves the scanner fails on the dirty fixture with exactly two `file:line` hits, passes on the clean fixture, and that `exclude` suppresses a real hit |
-| `leak-check-neutral` | Build-time, no VM | Proves that a documentation address, a generic home path and the public author name do not match |
+| `leak-scan-unit-test` | Build-time, no VM | Runs `tests/test_leak_scan.py`: pattern and allow-list parsing (a missing reason, an unknown directive, an empty pattern list and a stale entry are all refused or reported), masking of values and of path names, `file:line` output and its order, binary files and symlinks, the git, history and sweep modes |
+| `leak-scan-fixtures-test` | Build-time, no VM | Runs the packaged scanner against three committed trees of invented values: the dirty tree fails with exactly three `file:line` hits and no printed value, the clean and the allow-listed trees pass (the allow-listed one fails again with `--no-allow`), the scanner refuses to run without patterns, and `mkLeakCheck` builds over the clean tree |
 
 Run the checks from the repository root:
 

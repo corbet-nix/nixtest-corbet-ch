@@ -20,17 +20,15 @@
 #                                   squashfs slot, and (on the same node,
 #                                   once it's up) `lib/broken-disk.nix`'s
 #                                   format-then-rediscover round trip.
-#   leak-self-test.nix          -- `lib.mkLeakCheck` run against this repo's
-#                                   own source; must pass. The pattern list
-#                                   itself and the deliberately-dirty fixture
-#                                   directory are excluded.
-#   leak-detects-test.nix       -- the meta-test: the same scanner must fail
-#                                   (exit 1, printing file:line) on a dirty
-#                                   fixture tree, and honour `exclude`.
-#   leak-neutral-test.nix       -- the other direction: neutral values in the
-#                                   same shape (documentation address, generic
-#                                   home path, the public author name) must
-#                                   NOT match.
+#   leak-scan-unit-test.nix     -- the unit tests of tools/leak-scan (pattern
+#                                   and allow-list parsing, masking, file:line
+#                                   output, the git, history and sweep modes).
+#   leak-scan-fixtures-test.nix -- the packaged scanner against invented
+#                                   dirty, clean and allow-listed trees: it
+#                                   must fail on the first, pass on the others,
+#                                   print no value, and refuse to run without
+#                                   a pattern file. `mkLeakCheck` builds over
+#                                   the clean tree.
 
 {
   pkgs,
@@ -41,6 +39,7 @@
   mkBrokenDisk,
   mkPurityChecks,
   mkLeakCheck,
+  leak-scan,
   system ? null,
 }:
 
@@ -81,15 +80,11 @@
       ;
   };
 
-  leak-check-self = import ./leak-self-test.nix {
-    inherit pkgs mkLeakCheck src;
+  leak-scan-unit-test = import ./leak-scan-unit-test.nix {
+    inherit pkgs src;
   };
 
-  leak-check-detects = import ./leak-detects-test.nix {
-    inherit pkgs;
-  };
-
-  leak-check-neutral = import ./leak-neutral-test.nix {
-    inherit pkgs;
+  leak-scan-fixtures-test = import ./leak-scan-fixtures-test.nix {
+    inherit pkgs leak-scan mkLeakCheck;
   };
 }

@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""leak-scan: find private values in a source tree, a git revision or git history.
+
+The tool knows nothing about any particular private value. Everything it looks
+for comes from a pattern file that the caller supplies, so the file that lists
+private names can stay private while the tool is public.
+
+Pattern file (UTF-8, one directive per line; blank lines and lines starting
+with "#" are ignored):
+
+    <kind> <regex>             a pattern; <kind> is a lowercase word such as
+                               "host" or "address"; <regex> is a Python regular
+                               expression that runs to the end of the line
+    @ignore-path <glob>        files whose path matches are never scanned
+    @allow-line <kind> <regex> a line that matches <regex> is never reported
+                               for <kind> (licence and authorship lines)
+
+A pattern file without a single pattern is an error: a scan with nothing to
+look for must not pass.
+
+Allow-list (".leak-allow" at the root of the scanned tree, or the file given
+with --allow): one entry per line,
+
+    <path-glob> <kind|*> <reason>
+
+The reason is mandatory. The allow-list is public text: name paths and kinds,
+never the private value itself. An entry that matches no finding is reported
+as "stale-allow", so the list cannot rot.
+
+Output: "path:line: kind: excerpt", sorted, with every matched string replaced
+by "***" unless --reveal is given. Line 0 means the path itself matched.
+
+Exit status: 0 clean, 1 findings, 2 usage or configuration error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from typing import Iterable, Iterator
+
+KIND_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+ALLOW_FILE = ".leak-allow"
+MASK = "***"
+EXCERPT_WIDTH = 160
+MIN_REASON = 8
+BINARY_PROBE = 8000
+
+
+class ConfigError(Exception):
+    """A pattern file, an allow-list or a command line that cannot be used."""
+
+
+# ── Rules ───────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Pattern:
+    kind: str
+    regex: re.Pattern[str]
+
+
+@dataclass
+class Rules:
+    patterns: list[Pattern] = field(default_factory=list)
+    ignore_paths: list[str] = field(default_factory=list)
+    allow_lines: dict[str, list[re.Pattern[str]]] = field(default_factory=dict)
+
+    @property
+    def kinds(self) -> set[str]:
+        return {p.kind for p in self.patterns}
+
+
+def _compile(regex: str, origin: str, lineno: int) -> re.Pattern[str]:
+    try:
+        compiled = re.compile(regex)
+    except re.error as exc:
+        raise ConfigError(f"{origin}:{lineno}: bad regular expression: {exc}") from exc
+    if compiled.search(""):
+        raise ConfigError(f"{origin}:{lineno}: the expression matches the empty string")
+    return compiled
+
+
+def parse_patterns(text: str, origin: str = "patterns") -> Rules:
+    rules = Rules()
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip("\r")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        head = parts[0]
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if head == "@ignore-path":
+            if not rest:
+                raise ConfigError(f"{origin}:{lineno}: @ignore-path needs a glob")
+            rules.ignore_paths.append(rest)
+        elif head == "@allow-line":
+            sub = rest.split(None, 1)
+            if len(sub) != 2 or not KIND_RE.match(sub[0]):
+                raise ConfigError(f"{origin}:{lineno}: @allow-line needs a kind and a regex")
+            rules.allow_lines.setdefault(sub[0], []).append(
+                _compile(sub[1].strip(), origin, lineno)
+            )
+        elif head.startswith("@"):
+            raise ConfigError(f"{origin}:{lineno}: unknown directive {head}")
+        else:
+            if not KIND_RE.match(head):
+                raise ConfigError(
+                    f"{origin}:{lineno}: kind {head!r} must be lowercase letters, digits and dashes"
+                )
+            if not rest:
+                raise ConfigError(f"{origin}:{lineno}: kind {head!r} has no regular expression")
+            rules.patterns.append(Pattern(head, _compile(rest, origin, lineno)))
+    if not rules.patterns:
+        raise ConfigError(f"{origin}: no patterns; a scan with nothing to look for must not pass")
+    return rules
+
+
+@dataclass
+class AllowEntry:
+    glob: str
+    kind: str
+    reason: str
+    lineno: int
+    used: bool = False
+
+
+def parse_allow(text: str, origin: str = ALLOW_FILE) -> list[AllowEntry]:
+    entries: list[AllowEntry] = []
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip("\r")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            raise ConfigError(f"{origin}:{lineno}: expected '<path-glob> <kind|*> <reason>'")
+        glob, kind, reason = parts[0], parts[1], parts[2].strip()
+        if kind != "*" and not KIND_RE.match(kind):
+            raise ConfigError(f"{origin}:{lineno}: bad kind {kind!r}")
+        if len(reason) < MIN_REASON:
+            raise ConfigError(f"{origin}:{lineno}: the reason is too short to be one")
+        entries.append(AllowEntry(glob, kind, reason, lineno))
+    return entries
+
+
+# ── Findings ────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True, order=True)
+class Finding:
+    path: str
+    line: int
+    kind: str
+    excerpt: str
+
+    def render(self) -> str:
+        return f"{self.path}:{self.line}: {self.kind}: {self.excerpt}"
+
+    def as_dict(self) -> dict[str, object]:
+        return {"path": self.path, "line": self.line, "kind": self.kind, "excerpt": self.excerpt}
+
+
+def _spans(text: str, rules: Rules) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for pattern in rules.patterns:
+        for match in pattern.regex.finditer(text):
+            if match.end() > match.start():
+                spans.append((match.start(), match.end()))
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def excerpt_of(text: str, rules: Rules, reveal: bool) -> str:
+    """The line with every private string masked, trimmed to a readable width."""
+    pieces: list[str] = []
+    cursor = 0
+    first_hit = None
+    for start, end in _spans(text, rules):
+        pieces.append(text[cursor:start])
+        if first_hit is None:
+            first_hit = len("".join(pieces))
+        pieces.append(text[start:end] if reveal else MASK)
+        cursor = end
+    pieces.append(text[cursor:])
+    shown = "".join(pieces).strip()
+    if len(shown) > EXCERPT_WIDTH:
+        centre = first_hit if first_hit is not None else 0
+        begin = max(0, min(centre - EXCERPT_WIDTH // 2, len(shown) - EXCERPT_WIDTH))
+        shown = shown[begin : begin + EXCERPT_WIDTH]
+        if begin > 0:
+            shown = "…" + shown
+        shown += "…"
+    return shown
+
+
+def mask_path(path: str, rules: Rules, reveal: bool) -> str:
+    """A path as shown to the reader: a file name can carry a private value too."""
+    if reveal:
+        return path
+    out: list[str] = []
+    cursor = 0
+    for start, end in _spans(path, rules):
+        out.append(path[cursor:start])
+        out.append(MASK)
+        cursor = end
+    out.append(path[cursor:])
+    return "".join(out)
+
+
+def is_ignored(path: str, rules: Rules, extra: Iterable[str] = ()) -> bool:
+    return any(
+        fnmatch.fnmatchcase(path, glob) or path.startswith(glob.rstrip("/") + "/")
+        for glob in [*rules.ignore_paths, *extra]
+    )
+
+
+def scan_text(path: str, text: str, rules: Rules, reveal: bool = False) -> list[Finding]:
+    found: list[Finding] = []
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip("\r")
+        if not line:
+            continue
+        kinds: set[str] = set()
+        for pattern in rules.patterns:
+            if pattern.regex.search(line):
+                allowed = rules.allow_lines.get(pattern.kind, ())
+                if not any(rx.search(line) for rx in allowed):
+                    kinds.add(pattern.kind)
+        if kinds:
+            shown = excerpt_of(line, rules, reveal)
+            found.extend(Finding(path, lineno, kind, shown) for kind in sorted(kinds))
+    return found
+
+
+def scan_path_name(path: str, rules: Rules, reveal: bool = False) -> list[Finding]:
+    kinds = sorted({p.kind for p in rules.patterns if p.regex.search(path)})
+    if not kinds:
+        return []
+    shown = excerpt_of(path, rules, reveal)
+    return [Finding(path, 0, kind, shown) for kind in kinds]
+
+
+def is_binary(data: bytes) -> bool:
+    return b"\0" in data[:BINARY_PROBE]
+
+
+def scan_entries(
+    entries: Iterable[tuple[str, bytes]],
+    rules: Rules,
+    allow: list[AllowEntry],
+    extra_ignore: Iterable[str] = (),
+    reveal: bool = False,
+    allow_origin: str = ALLOW_FILE,
+) -> tuple[list[Finding], int]:
+    """Scan (path, content) pairs. Returns (findings, files scanned)."""
+    findings: list[Finding] = []
+    scanned = 0
+    extra = list(extra_ignore)
+    for path, data in entries:
+        if is_ignored(path, rules, extra):
+            continue
+        scanned += 1
+        findings.extend(scan_path_name(path, rules, reveal))
+        if is_binary(data):
+            continue
+        findings.extend(scan_text(path, data.decode("utf-8", "replace"), rules, reveal))
+    kept = apply_allow(findings, allow)
+    for entry in allow:
+        if not entry.used and (entry.kind == "*" or entry.kind in rules.kinds):
+            kept.append(
+                Finding(
+                    allow_origin,
+                    entry.lineno,
+                    "stale-allow",
+                    f"{entry.glob} {entry.kind}: the entry matches no finding",
+                )
+            )
+    shown = [
+        Finding(mask_path(f.path, rules, reveal), f.line, f.kind, f.excerpt) for f in sorted(kept)
+    ]
+    return shown, scanned
+
+
+def apply_allow(findings: list[Finding], allow: list[AllowEntry]) -> list[Finding]:
+    kept: list[Finding] = []
+    for finding in findings:
+        allowed = False
+        for entry in allow:
+            if entry.kind in ("*", finding.kind) and fnmatch.fnmatchcase(finding.path, entry.glob):
+                entry.used = True
+                allowed = True
+        if not allowed:
+            kept.append(finding)
+    return kept
+
+
+# ── Sources of content ──────────────────────────────────────────────────────
+
+
+def iter_directory(root: str) -> Iterator[tuple[str, bytes]]:
+    for current, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(current, d))]):
+            if name == ".git":
+                continue
+            full = os.path.join(current, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if os.path.islink(full):
+                yield rel, os.fsencode(os.readlink(full))
+            elif os.path.isfile(full):
+                with open(full, "rb") as handle:
+                    yield rel, handle.read()
+
+
+def _git(repo: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", repo, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+def rev_exists(repo: str, rev: str) -> bool:
+    return _git(repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode == 0
+
+
+def git_tree_entries(repo: str, rev: str) -> list[tuple[str, bytes]]:
+    """Every blob and symlink of <rev> without touching the working tree."""
+    listing = _git(repo, "ls-tree", "-r", "-z", "--full-tree", rev)
+    if listing.returncode != 0:
+        raise ConfigError(f"git ls-tree {rev} failed in {repo}: {listing.stderr.decode().strip()}")
+    wanted: list[tuple[str, str]] = []
+    for record in listing.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, path = record.partition(b"\t")
+        mode, kind, sha = meta.split()
+        if kind != b"blob":
+            continue  # submodules and anything that is not file content
+        wanted.append((path.decode("utf-8", "replace"), sha.decode()))
+    if not wanted:
+        return []
+    proc = subprocess.Popen(
+        ["git", "-C", repo, "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def feed() -> None:
+        try:
+            for _, sha in wanted:
+                proc.stdin.write(sha.encode() + b"\n")  # type: ignore[union-attr]
+        finally:
+            proc.stdin.close()  # type: ignore[union-attr]
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    out: list[tuple[str, bytes]] = []
+    for path, _ in wanted:
+        header = proc.stdout.readline().split()
+        if len(header) != 3:
+            raise ConfigError(f"git cat-file returned an unexpected answer for {path}")
+        size = int(header[2])
+        data = proc.stdout.read(size)
+        proc.stdout.read(1)
+        out.append((path, data))
+    feeder.join()
+    proc.wait()
+    return sorted(out)
+
+
+# ── History ─────────────────────────────────────────────────────────────────
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+@dataclass
+class KindHistory:
+    commits: set[str] = field(default_factory=set)
+    lines: int = 0
+    first: tuple[int, str, str] | None = None  # (index from newest, sha, date) of the OLDEST hit
+    last: tuple[int, str, str] | None = None  # (index from newest, sha, date) of the NEWEST hit
+    examples: list[dict[str, object]] = field(default_factory=list)
+
+
+def scan_history(
+    repo: str, rev: str, rules: Rules, extra_ignore: Iterable[str] = (), reveal: bool = False
+) -> dict[str, object]:
+    """Every line a commit added, and every commit message, on the way to <rev>."""
+    proc = subprocess.run(
+        [
+            "git", "-C", repo, "log", "-p", "-U0", "-M", "--no-color", "--no-ext-diff",
+            "--no-textconv", "--format=%x01%H%x00%aI%x00%B%x02", rev,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ConfigError(f"git log {rev} failed in {repo}: {proc.stderr.decode().strip()}")
+    text = proc.stdout.decode("utf-8", "replace")
+    extra = list(extra_ignore)
+    by_kind: dict[str, KindHistory] = {}
+    commits = 0
+
+    def record(index: int, sha: str, date: str, found: Finding) -> None:
+        hist = by_kind.setdefault(found.kind, KindHistory())
+        hist.commits.add(sha)
+        hist.lines += 1
+        if hist.first is None or index > hist.first[0]:
+            hist.first = (index, sha, date)
+        if hist.last is None or index < hist.last[0]:
+            hist.last = (index, sha, date)
+        if len(hist.examples) < 3:
+            hist.examples.append(
+                {
+                    "commit": sha[:12],
+                    "path": mask_path(found.path, rules, reveal),
+                    "line": found.line,
+                    "excerpt": found.excerpt,
+                }
+            )
+
+    for index, chunk in enumerate(c for c in text.split("\x01") if c):
+        commits += 1
+        head, _, rest = chunk.partition("\x02")
+        sha, _, tail = head.partition("\0")
+        date, _, message = tail.partition("\0")
+        for found in scan_text("<message>", message, rules, reveal):
+            record(index, sha, date, found)
+        path: str | None = None
+        newline = 0
+        in_hunk = False
+        for raw in rest.split("\n"):
+            if raw.startswith("diff --git "):
+                path, in_hunk = None, False
+            elif not in_hunk and raw.startswith("+++ "):
+                target = raw[4:]
+                path = None if target == "/dev/null" else target[2:] if target.startswith("b/") else target
+                if path is not None and not is_ignored(path, rules, extra):
+                    for found in scan_path_name(path, rules, reveal):
+                        record(index, sha, date, found)
+            elif raw.startswith("@@"):
+                match = _HUNK.match(raw)
+                if match:
+                    newline, in_hunk = int(match.group(1)), True
+            elif in_hunk and raw.startswith("+") and path is not None:
+                if not is_ignored(path, rules, extra):
+                    for found in scan_text(path, raw[1:], rules, reveal):
+                        record(index, sha, date, Finding(path, newline, found.kind, found.excerpt))
+                newline += 1
+    kinds_out: dict[str, object] = {}
+    for kind in sorted(by_kind):
+        hist = by_kind[kind]
+        kinds_out[kind] = {
+            "commits": len(hist.commits),
+            "lines": hist.lines,
+            "first": {"commit": hist.first[1], "date": hist.first[2]} if hist.first else None,
+            "last": {"commit": hist.last[1], "date": hist.last[2]} if hist.last else None,
+            "examples": hist.examples,
+        }
+    hit_commits = set().union(*(h.commits for h in by_kind.values())) if by_kind else set()
+    return {"commits": commits, "commits_with_hits": len(hit_commits), "kinds": kinds_out}
+
+
+# ── Command line ────────────────────────────────────────────────────────────
+
+
+def load_rules(path: str | None) -> Rules:
+    path = path or os.environ.get("LEAK_PATTERNS_FILE")
+    if not path:
+        raise ConfigError("no pattern file: pass --patterns FILE or set LEAK_PATTERNS_FILE")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return parse_patterns(handle.read(), path)
+    except OSError as exc:
+        raise ConfigError(f"cannot read the pattern file: {exc}") from exc
+
+
+def load_allow(explicit: str | None, disabled: bool, tree_text: str | None) -> tuple[list[AllowEntry], str]:
+    if disabled:
+        return [], ALLOW_FILE
+    if explicit:
+        try:
+            with open(explicit, encoding="utf-8") as handle:
+                return parse_allow(handle.read(), explicit), explicit
+        except OSError as exc:
+            raise ConfigError(f"cannot read the allow-list: {exc}") from exc
+    if tree_text is not None:
+        return parse_allow(tree_text, ALLOW_FILE), ALLOW_FILE
+    return [], ALLOW_FILE
+
+
+def split_allow_entries(entries: list[tuple[str, bytes]]) -> str | None:
+    for path, data in entries:
+        if path == ALLOW_FILE:
+            return data.decode("utf-8", "replace")
+    return None
+
+
+def scan_one(args: argparse.Namespace, rules: Rules, repo: str | None, root: str | None) -> dict[str, object]:
+    if repo is not None:
+        entries = git_tree_entries(repo, args.rev)
+    else:
+        assert root is not None
+        entries = list(iter_directory(root))
+    allow, origin = load_allow(args.allow, args.no_allow, split_allow_entries(entries))
+    findings, scanned = scan_entries(entries, rules, allow, args.exclude, args.reveal, origin)
+    return {"scanned": scanned, "findings": findings}
+
+
+def summarise(findings: list[Finding]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for finding in findings:
+        counts[finding.kind] = counts.get(finding.kind, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def sweep(args: argparse.Namespace, rules: Rules) -> int:
+    parent = args.sweep
+    rows: list[dict[str, object]] = []
+    exit_status = 0
+    for name in sorted(os.listdir(parent)):
+        repo = os.path.join(parent, name)
+        if not os.path.exists(os.path.join(repo, ".git")):
+            continue
+        if not rev_exists(repo, args.rev):
+            rows.append({"repo": name, "error": f"no {args.rev}"})
+            exit_status = 2
+            continue
+        if args.history:
+            hist = scan_history(repo, args.rev, rules, args.exclude, args.reveal)
+            rows.append({"repo": name, **hist})
+            exit_status = max(exit_status, 1 if hist["kinds"] else 0)
+        else:
+            result = scan_one(args, rules, repo, None)
+            findings: list[Finding] = result["findings"]  # type: ignore[assignment]
+            rows.append(
+                {
+                    "repo": name,
+                    "scanned": result["scanned"],
+                    "total": len(findings),
+                    "kinds": summarise(findings),
+                    "findings": [f.as_dict() for f in findings],
+                }
+            )
+            exit_status = max(exit_status, 1 if findings else 0)
+    if args.format == "json":
+        json.dump({"rev": args.rev, "history": args.history, "repos": rows}, sys.stdout, indent=1, sort_keys=True)
+        sys.stdout.write("\n")
+    else:
+        for row in rows:
+            if "error" in row:
+                print(f"{row['repo']}: {row['error']}")
+            elif args.history:
+                kinds = row["kinds"]
+                detail = ", ".join(
+                    f"{k} {v['commits']}c/{v['lines']}l"  # type: ignore[index]
+                    for k, v in kinds.items()  # type: ignore[union-attr]
+                )
+                print(f"{row['repo']}: {row['commits_with_hits']}/{row['commits']} commits  {detail}")
+            else:
+                detail = ", ".join(f"{k} {v}" for k, v in row["kinds"].items())  # type: ignore[union-attr]
+                print(f"{row['repo']}: {row['total']} findings  {detail}".rstrip())
+    return exit_status
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="leak-scan",
+        description="Find private values in a tree, a git revision or git history.",
+    )
+    parser.add_argument("root", nargs="?", help="directory to scan")
+    parser.add_argument("--patterns", help="pattern file (default: $LEAK_PATTERNS_FILE)")
+    parser.add_argument("--allow", help="allow-list file (default: .leak-allow in the scanned tree)")
+    parser.add_argument("--no-allow", action="store_true", help="ignore every allow-list")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="skip matching paths")
+    parser.add_argument("--git", metavar="REPO", help="scan the tree of --rev in this repository")
+    parser.add_argument("--history", metavar="REPO", nargs="?", const=True, help="scan every added line and commit message reachable from --rev")
+    parser.add_argument("--sweep", metavar="PARENT", help="scan every git repository directly under PARENT")
+    parser.add_argument("--rev", default=None, help="revision for --git/--history/--sweep (default HEAD; origin/main for --sweep)")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--reveal", action="store_true", help="print matched strings instead of masking them")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        rules = load_rules(args.patterns)
+        if args.sweep:
+            if args.root or args.git or isinstance(args.history, str):
+                raise ConfigError("--sweep takes no other target")
+            args.history = bool(args.history)
+            args.rev = args.rev or "origin/main"
+            return sweep(args, rules)
+        args.rev = args.rev or "HEAD"
+        if args.history:
+            repo = args.history if isinstance(args.history, str) else args.git
+            if not repo:
+                raise ConfigError("--history needs a repository")
+            hist = scan_history(repo, args.rev, rules, args.exclude, args.reveal)
+            if args.format == "json":
+                json.dump(hist, sys.stdout, indent=1, sort_keys=True)
+                sys.stdout.write("\n")
+            else:
+                print(f"{hist['commits_with_hits']} of {hist['commits']} commits carry private values")
+                for kind, row in hist["kinds"].items():  # type: ignore[union-attr]
+                    print(
+                        f"{kind}: {row['commits']} commits, {row['lines']} lines, "
+                        f"first {row['first']['commit'][:12]} {row['first']['date']}, "
+                        f"last {row['last']['commit'][:12]} {row['last']['date']}"
+                    )
+            return 1 if hist["kinds"] else 0
+        if bool(args.root) == bool(args.git):
+            raise ConfigError("give exactly one of: a directory, --git REPO, --history REPO, --sweep PARENT")
+        result = scan_one(args, rules, args.git, args.root)
+    except ConfigError as exc:
+        print(f"leak-scan: {exc}", file=sys.stderr)
+        return 2
+    findings: list[Finding] = result["findings"]  # type: ignore[assignment]
+    if args.format == "json":
+        json.dump(
+            {"scanned": result["scanned"], "findings": [f.as_dict() for f in findings]},
+            sys.stdout, indent=1, sort_keys=True,
+        )
+        sys.stdout.write("\n")
+    else:
+        for finding in findings:
+            print(finding.render())
+        counts = ", ".join(f"{k} {v}" for k, v in summarise(findings).items())
+        verdict = f"{len(findings)} finding(s): {counts}" if findings else "clean"
+        print(f"leak-scan: {result['scanned']} files scanned, {verdict}", file=sys.stderr)
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
